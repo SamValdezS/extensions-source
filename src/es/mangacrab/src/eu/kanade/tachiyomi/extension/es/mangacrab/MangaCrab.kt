@@ -44,14 +44,14 @@ abstract class MangaCrab :
     private val mvClientMutex = Mutex()
 
     @Volatile
-    private var scannedMvClient: String? = null
+    private var lastScanAt = 0L
 
     private suspend fun apiGet(url: HttpUrl): Response {
         val mvClient = preferences.getString(PREF_MV_CLIENT, null) ?: fetchMvClient(null)
         return try {
             client.get(url, apiHeaders(mvClient), Fetch.XHR)
         } catch (e: HttpException) {
-            if (e.code != 403 || mvClient == scannedMvClient) throw e
+            if (e.code != 401 && e.code != 403) throw e
             val freshMvClient = fetchMvClient(mvClient)
             if (freshMvClient == mvClient) throw e
             client.get(url, apiHeaders(freshMvClient), Fetch.XHR)
@@ -62,18 +62,45 @@ abstract class MangaCrab :
         .set(mvClient.substringBefore(':'), mvClient.substringAfter(':'))
         .build()
 
+    private suspend fun probeMvClient(mvClient: String): Boolean = try {
+        client.get("$apiUrl/mangas/filters".toHttpUrl(), apiHeaders(mvClient), Fetch.XHR).close()
+        true
+    } catch (e: HttpException) {
+        false
+    } catch (e: java.io.IOException) {
+        false
+    }
+
     private suspend fun fetchMvClient(stale: String?): String = mvClientMutex.withLock {
         preferences.getString(PREF_MV_CLIENT, null)?.takeIf { it != stale }?.let { return it }
-        val mvClient = client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
-            .select("link[rel=modulepreload]")
-            .firstNotNullOfOrNull { chunk ->
-                val script = client.get(chunk.absUrl("href"), Fetch.SCRIPT).body.string()
-                MV_CLIENT_REGEX.find(script)?.let { "${it.groupValues[1]}:${it.groupValues[2]}" }
+        val now = System.currentTimeMillis()
+        if (stale != null && now - lastScanAt < RESCAN_COOLDOWN_MS) return stale
+        lastScanAt = now
+
+        val home = client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
+        val scriptUrls = (
+            home.select("link[rel=modulepreload]").map { it.absUrl("href") } +
+                home.select("script[src]").map { it.absUrl("src") }
+            ).filter { it.isNotBlank() }.distinct().take(MAX_SCRIPTS)
+
+        val candidates = LinkedHashSet<String>()
+        for (scriptUrl in scriptUrls) {
+            val script = try {
+                client.get(scriptUrl, Fetch.SCRIPT).body.string()
+            } catch (e: java.io.IOException) {
+                continue
+            } catch (e: HttpException) {
+                continue
             }
+            for (regex in MV_CLIENT_REGEXES) {
+                regex.findAll(script).forEach { candidates += "${it.groupValues[1]}:${it.groupValues[2]}" }
+            }
+        }
+
+        val working = candidates.take(MAX_CANDIDATES).firstOrNull { probeMvClient(it) }
             ?: throw Exception("No se encontró el cliente de la API")
-        scannedMvClient = mvClient
-        preferences.edit().putString(PREF_MV_CLIENT, mvClient).apply()
-        mvClient
+        preferences.edit().putString(PREF_MV_CLIENT, working).apply()
+        working
     }
 
     override suspend fun getPopularMangaList(page: Int): MangasPage = getMangas(page, feed = "discover")
@@ -229,7 +256,13 @@ abstract class MangaCrab :
         const val PER_PAGE = 24
         const val CHAPTERS_PER_PAGE = 5000
         const val PREF_MV_CLIENT = "pref_mv_header"
-        val MV_CLIENT_REGEX = Regex("""return\s*\{\s*["'`]([A-Za-z0-9-]+)["'`]\s*:\s*[`"']([A-Za-z0-9_-]+)[`"']\s*\}\s*\}\s*function""")
+        val MV_CLIENT_REGEXES = listOf(
+            Regex("""return\s*\{\s*["'`]([A-Za-z0-9-]+)["'`]\s*:\s*[`"']([A-Za-z0-9_-]+)[`"']\s*\}\s*\}\s*function"""),
+            Regex("""\{\s*["'`]([A-Za-z][A-Za-z0-9-]{1,30})["'`]\s*:\s*[`"']([A-Za-z0-9_-]{16,64})[`"']\s*\}"""),
+        )
+        const val RESCAN_COOLDOWN_MS = 60_000L
+        const val MAX_SCRIPTS = 25
+        const val MAX_CANDIDATES = 10
         const val PREF_SHOW_LOCKED = "pref_show_locked"
         val UNLOCK_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm", Locale.ROOT)
     }
