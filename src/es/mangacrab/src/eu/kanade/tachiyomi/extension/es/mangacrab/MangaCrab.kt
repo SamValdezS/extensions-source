@@ -1,5 +1,11 @@
 package eu.kanade.tachiyomi.extension.es.mangacrab
 
+import android.annotation.SuppressLint
+import android.app.Application
+import android.os.Handler
+import android.os.Looper
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.network.HttpException
@@ -19,18 +25,28 @@ import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.long
 import keiyoushi.utils.parseAs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 @Source
 abstract class MangaCrab :
@@ -42,34 +58,123 @@ abstract class MangaCrab :
     private val apiUrl get() = "$baseUrl/api/mv"
 
     private val mvClientMutex = Mutex()
+    private val tokenMutex = Mutex()
 
     @Volatile
     private var lastScanAt = 0L
 
+    @Volatile
+    private var tokenState: TokenState? = null
+
+    private class TokenState(val client: String, val value: String, val renewAt: Long)
+
     private suspend fun apiGet(url: HttpUrl): Response {
         val mvClient = preferences.getString(PREF_MV_CLIENT, null) ?: fetchMvClient(null)
-        return try {
-            client.get(url, apiHeaders(mvClient), Fetch.XHR)
+        try {
+            return getWithToken(url, mvClient, forceRenew = false)
+        } catch (e: HttpException) {
+            if (e.code != 401 && e.code != 403) throw e
+        }
+        try {
+            return getWithToken(url, mvClient, forceRenew = true)
         } catch (e: HttpException) {
             if (e.code != 401 && e.code != 403) throw e
             val freshMvClient = fetchMvClient(mvClient)
             if (freshMvClient == mvClient) throw e
-            client.get(url, apiHeaders(freshMvClient), Fetch.XHR)
+            return getWithToken(url, freshMvClient, forceRenew = false)
         }
     }
 
-    private fun apiHeaders(mvClient: String): Headers = headersBuilder()
+    private suspend fun getWithToken(url: HttpUrl, mvClient: String, forceRenew: Boolean): Response {
+        val token = getToken(mvClient, forceRenew)
+        return client.get(url, apiHeaders(mvClient, token), Fetch.XHR)
+    }
+
+    private fun apiHeaders(mvClient: String, token: String?): Headers = headersBuilder()
         .set(mvClient.substringBefore(':'), mvClient.substringAfter(':'))
+        .apply { if (token != null) set("x-mv-token", token) }
         .build()
 
-    private suspend fun probeMvClient(mvClient: String): Boolean = try {
-        client.get("$apiUrl/mangas/filters".toHttpUrl(), apiHeaders(mvClient), Fetch.XHR).close()
+    private suspend fun getToken(mvClient: String, force: Boolean): String = tokenMutex.withLock {
+        val cached = tokenState
+        if (!force && cached != null && cached.client == mvClient && System.currentTimeMillis() < cached.renewAt) {
+            return cached.value
+        }
+        requestToken(mvClient).value
+    }
+
+    private suspend fun requestToken(mvClient: String): TokenState {
+        val turnstile = solveTurnstile()
+        val headers = apiHeaders(mvClient, null).newBuilder()
+            .apply { if (turnstile != null) set("x-mv-cf", turnstile) }
+            .build()
+        val dto = client.get("$apiUrl/token".toHttpUrl(), headers, Fetch.XHR).parseAs<TokenDto>()
+        val ttl = dto.expiresIn * 1000
+        val state = TokenState(mvClient, dto.token, System.currentTimeMillis() + ttl / 2)
+        tokenState = state
+        return state
+    }
+
+    private suspend fun canIssueToken(mvClient: String): Boolean = try {
+        requestToken(mvClient)
         true
     } catch (e: HttpException) {
         false
     } catch (e: java.io.IOException) {
         false
     }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun solveTurnstile(): String? {
+        val siteKey = preferences.getString(PREF_SITEKEY, null) ?: DEFAULT_SITEKEY
+        val app = Injekt.get<Application>()
+        val userAgent = headersBuilder().build()["User-Agent"]
+        val mainHandler = Handler(Looper.getMainLooper())
+        val token = withContext(Dispatchers.Main) {
+            withTimeoutOrNull(TURNSTILE_TIMEOUT_MS) {
+                suspendCancellableCoroutine<String?> { cont ->
+                    val webView = WebView(app)
+                    val done = AtomicBoolean(false)
+                    fun finish(result: String?) {
+                        if (!done.compareAndSet(false, true)) return
+                        mainHandler.post {
+                            webView.stopLoading()
+                            webView.destroy()
+                        }
+                        if (cont.isActive) cont.resume(result)
+                    }
+                    webView.settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        if (userAgent != null) userAgentString = userAgent
+                    }
+                    webView.addJavascriptInterface(TurnstileBridge { finish(it) }, "AndroidTurnstile")
+                    cont.invokeOnCancellation { finish(null) }
+                    webView.loadDataWithBaseURL("$baseUrl/", turnstileHtml(siteKey), "text/html", "utf-8", null)
+                }
+            }
+        }
+        return token?.takeIf { it.isNotBlank() }
+    }
+
+    private fun turnstileHtml(siteKey: String) = """
+        <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width"></head><body>
+        <div id="w"></div>
+        <script>
+        function go() {
+          try {
+            turnstile.render('#w', {
+              sitekey: '$siteKey',
+              appearance: 'interaction-only',
+              callback: function (t) { AndroidTurnstile.onToken(t); },
+              'error-callback': function () { AndroidTurnstile.onError(); }
+            });
+          } catch (e) { AndroidTurnstile.onError(); }
+        }
+        </script>
+        <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer onload="go()"></script>
+        </body></html>
+    """.trimIndent()
 
     private suspend fun fetchMvClient(stale: String?): String = mvClientMutex.withLock {
         preferences.getString(PREF_MV_CLIENT, null)?.takeIf { it != stale }?.let { return it }
@@ -84,6 +189,7 @@ abstract class MangaCrab :
             ).filter { it.isNotBlank() }.distinct().take(MAX_SCRIPTS)
 
         val candidates = LinkedHashSet<String>()
+        var siteKey: String? = null
         for (scriptUrl in scriptUrls) {
             val script = try {
                 client.get(scriptUrl, Fetch.SCRIPT).body.string()
@@ -95,9 +201,11 @@ abstract class MangaCrab :
             for (regex in MV_CLIENT_REGEXES) {
                 regex.findAll(script).forEach { candidates += "${it.groupValues[1]}:${it.groupValues[2]}" }
             }
+            SITEKEY_REGEX.find(script)?.let { siteKey = it.groupValues[1] }
         }
+        siteKey?.let { preferences.edit().putString(PREF_SITEKEY, it).apply() }
 
-        val working = candidates.take(MAX_CANDIDATES).firstOrNull { probeMvClient(it) }
+        val working = candidates.take(MAX_CANDIDATES).firstOrNull { canIssueToken(it) }
             ?: throw Exception("No se encontró el cliente de la API")
         preferences.edit().putString(PREF_MV_CLIENT, working).apply()
         working
@@ -256,14 +364,32 @@ abstract class MangaCrab :
         const val PER_PAGE = 24
         const val CHAPTERS_PER_PAGE = 5000
         const val PREF_MV_CLIENT = "pref_mv_header"
+        const val PREF_SITEKEY = "pref_mv_sitekey"
+        const val DEFAULT_SITEKEY = "0x4AAAAAAG3zWUqUIcQtYn2x"
+        const val TURNSTILE_TIMEOUT_MS = 40_000L
+        val SITEKEY_REGEX = Regex("""sitekey\s*:\s*[`"']?(0x[A-Za-z0-9_-]{10,})[`"']?""")
         val MV_CLIENT_REGEXES = listOf(
             Regex("""return\s*\{\s*["'`]([A-Za-z0-9-]+)["'`]\s*:\s*[`"']([A-Za-z0-9_-]+)[`"']\s*\}\s*\}\s*function"""),
             Regex("""\{\s*["'`]([A-Za-z][A-Za-z0-9-]{1,30})["'`]\s*:\s*[`"']([A-Za-z0-9_-]{16,64})[`"']\s*\}"""),
         )
         const val RESCAN_COOLDOWN_MS = 60_000L
         const val MAX_SCRIPTS = 25
-        const val MAX_CANDIDATES = 10
+        const val MAX_CANDIDATES = 3
         const val PREF_SHOW_LOCKED = "pref_show_locked"
         val UNLOCK_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm", Locale.ROOT)
     }
+}
+
+@Serializable
+private class TokenDto(
+    val token: String,
+    @SerialName("expires_in") val expiresIn: Long,
+)
+
+private class TurnstileBridge(private val onResult: (String?) -> Unit) {
+    @JavascriptInterface
+    fun onToken(token: String?) = onResult(token)
+
+    @JavascriptInterface
+    fun onError() = onResult(null)
 }
