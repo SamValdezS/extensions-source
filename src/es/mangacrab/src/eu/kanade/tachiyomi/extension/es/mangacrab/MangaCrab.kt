@@ -456,8 +456,7 @@ abstract class MangaCrab :
     }
 }
 
-private class TurnstileRequiredException :
-    Exception("Cloudflare pide verificación: abre la fuente en WebView, resuélvela y vuelve a intentarlo")
+private class TurnstileRequiredException : Exception("Cloudflare pide verificación: abre la fuente en WebView, resuélvela y vuelve a intentarlo")
 
 private class TurnstileBridge(private val onResult: (String?) -> Unit) {
     @JavascriptInterface
